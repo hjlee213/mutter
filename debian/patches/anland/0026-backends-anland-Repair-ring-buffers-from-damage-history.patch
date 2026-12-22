@@ -1,0 +1,432 @@
+From: hjlee213 <220999771+hjlee213@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:50:00 +0900
+Subject: backends/anland: Repair ring buffers from damage history
+
+Any damage currently promotes the paint to a full stage redraw, because a
+partial clip on an offscreen ring buffer has no buffer age and leaves the
+damage which that buffer missed unpainted.
+
+Track a paint sequence per ring buffer and derive an EGL style buffer age
+from it, so that the existing per-view damage history can repair the
+missed regions. Fall back to a full redraw when the history is unknown
+(activation, view rebuild, reconnect, age out of range) or when the
+repair region extents exceed half of the framebuffer.
+
+Experimental and off by default. Set MUTTER_ANLAND_PARTIAL_DAMAGE=1 to
+enable it.
+---
+--- a/src/backends/meta-stage-view.h	2026-12-22 11:48:35.098746576 +0900
++++ b/src/backends/meta-stage-view.h	2026-12-22 11:48:35.282746576 +0900
+@@ -30,3 +30,12 @@
+ void meta_stage_view_uninhibit_cursor_overlay (MetaStageView *view);
+ 
+ gboolean meta_stage_view_is_cursor_overlay_inhibited (MetaStageView *view);
++
++/* Ring of consumer-owned render targets (MUTTER_ANLAND_PARTIAL_DAMAGE).
++ * -1: the view does not paint into a ring (default, unchanged behaviour).
++ *  0: ring paint, history of the target buffer unknown: repaint everything.
++ * >0: ring paint, EGL-style buffer age of the target buffer. */
++void meta_stage_view_set_ring_buffer_age (MetaStageView *view,
++                                          int            buffer_age);
++
++int meta_stage_view_get_ring_buffer_age (MetaStageView *view);
+--- a/src/backends/meta-stage-view.c	2026-12-22 11:48:35.122746576 +0900
++++ b/src/backends/meta-stage-view.c	2026-12-22 11:48:35.286746576 +0900
+@@ -31,6 +31,8 @@
+    */
+   ClutterDamageHistory *damage_history;
+ 
++  int ring_buffer_age;
++
+   guint notify_presented_handle_id;
+ 
+   CoglFrameClosure *frame_cb_closure;
+@@ -151,6 +153,7 @@
+     meta_stage_view_get_instance_private (view);
+ 
+   priv->damage_history = clutter_damage_history_new ();
++  priv->ring_buffer_age = -1;
+ }
+ 
+ static void
+@@ -175,6 +178,25 @@
+   return priv->damage_history;
+ }
+ 
++void
++meta_stage_view_set_ring_buffer_age (MetaStageView *view,
++                                     int            buffer_age)
++{
++  MetaStageViewPrivate *priv =
++    meta_stage_view_get_instance_private (view);
++
++  priv->ring_buffer_age = buffer_age;
++}
++
++int
++meta_stage_view_get_ring_buffer_age (MetaStageView *view)
++{
++  MetaStageViewPrivate *priv =
++    meta_stage_view_get_instance_private (view);
++
++  return priv->ring_buffer_age;
++}
++
+ typedef struct _NotifyPresentedClosure
+ {
+   ClutterStageView *view;
+--- a/src/backends/meta-stage-impl.c	2026-12-22 11:48:35.146746576 +0900
++++ b/src/backends/meta-stage-impl.c	2026-12-22 11:48:35.286746576 +0900
+@@ -485,6 +485,20 @@
+   return is_warmed_up && can_use_clipped_redraw;
+ }
+ 
++/* A ring-buffer repair larger than half of the framebuffer is cheaper as a
++ * full repaint.
++ */
++static gboolean
++ring_repair_is_affordable (const MtkRegion *region,
++                           int              fb_width,
++                           int              fb_height)
++{
++  MtkRectangle extents = mtk_region_get_extents (region);
++
++  return (int64_t) extents.width * extents.height <=
++         (int64_t) fb_width * fb_height / 2;
++}
++
+ static void
+ meta_stage_impl_redraw_view_primary (MetaStageImpl    *stage_impl,
+                                      ClutterStageView *stage_view,
+@@ -510,6 +524,8 @@
+   float fb_scale;
+   int fb_width, fb_height;
+   int buffer_age = 0;
++  int ring_buffer_age;
++  gboolean ring_mode;
+ 
+   COGL_TRACE_BEGIN_SCOPED (RedrawViewPrimary,
+                            "Meta::StageImpl::redraw_view_primary()");
+@@ -544,6 +560,18 @@
+                                              buffer_age);
+     }
+ 
++  /* Ring of consumer-owned offscreen targets: the age comes from the
++   * per-buffer paint sequence kept by the backend, not from EGL.
++   */
++  ring_buffer_age = meta_stage_view_get_ring_buffer_age (view);
++  ring_mode = ring_buffer_age >= 0;
++  if (ring_mode)
++    {
++      buffer_age = ring_buffer_age;
++      buffer_has_valid_damage_history =
++        clutter_damage_history_is_age_valid (damage_history, buffer_age);
++    }
++
+   clutter_get_debug_flags (NULL, &paint_debug_flags, NULL);
+ 
+   use_clipped_redraw =
+@@ -554,6 +582,16 @@
+                                onscreen,
+                                stage_window);
+ 
++  /* An offscreen target skips the age checks in should_use_clipped_redraw()
++   * and would clip without any history. A ring target must only clip when
++   * its history is known.
++   */
++  if (ring_mode)
++    use_clipped_redraw =
++      !is_full_redraw &&
++      buffer_has_valid_damage_history &&
++      !(paint_debug_flags & CLUTTER_DEBUG_DISABLE_CLIPPED_REDRAWS);
++
+   if (use_clipped_redraw)
+     {
+       fb_clip_region = offset_scale_and_clamp_region (redraw_clip,
+@@ -606,8 +644,11 @@
+     swap_region = mtk_region_copy (fb_clip_region);
+ 
+   swap_with_damage = FALSE;
+-  if (has_buffer_age)
++  if (has_buffer_age || ring_mode)
+     {
++      /* Always record the scene damage of this paint (before the repair
++       * union below), so that other ring buffers can repair from it later.
++       */
+       clutter_damage_history_record (damage_history, fb_clip_region);
+ 
+       if (use_clipped_redraw)
+@@ -623,12 +664,33 @@
+               mtk_region_union (fb_clip_region, old_damage);
+             }
+ 
+-          meta_topic (META_DEBUG_BACKEND,
+-                      "Reusing back buffer(age=%d) - repairing region: num rects: %d",
+-                      buffer_age,
+-                      mtk_region_num_rectangles (fb_clip_region));
++          if (ring_mode &&
++              !ring_repair_is_affordable (fb_clip_region, fb_width, fb_height))
++            {
++              MtkRectangle fb_rect = {
++                .width = fb_width,
++                .height = fb_height,
++              };
++
++              meta_topic (META_DEBUG_BACKEND,
++                          "Ring buffer repair too large: forcing full redraw");
++
++              use_clipped_redraw = FALSE;
++              swap_with_damage = FALSE;
++              g_clear_pointer (&fb_clip_region, mtk_region_unref);
++              fb_clip_region = mtk_region_create_rectangle (&fb_rect);
++              g_clear_pointer (&redraw_clip, mtk_region_unref);
++              redraw_clip = mtk_region_create_rectangle (&view_rect);
++            }
++          else
++            {
++              meta_topic (META_DEBUG_BACKEND,
++                          "Reusing back buffer(age=%d) - repairing region: num rects: %d",
++                          buffer_age,
++                          mtk_region_num_rectangles (fb_clip_region));
+ 
+-          swap_with_damage = TRUE;
++              swap_with_damage = TRUE;
++            }
+         }
+ 
+       clutter_damage_history_step (damage_history);
+--- a/src/backends/anland/meta-backend-anland.c	2026-12-22 11:48:35.182746576 +0900
++++ b/src/backends/anland/meta-backend-anland.c	2026-12-22 11:48:35.286746576 +0900
+@@ -61,6 +61,9 @@
+   CoglFramebuffer *placeholder_framebuffer;
+   CoglFramebuffer *buffer_framebuffers[MAX_BUFS];
+   gboolean buffer_dirty[MAX_BUFS];
++  gboolean partial_damage;
++  int64_t paint_sequence;
++  int64_t buffer_paint_sequence[MAX_BUFS];
+   int current_buffer;
+   gboolean consumer_active;
+   gboolean frame_clock_inhibited;
+@@ -393,6 +396,106 @@
+   backend->frame_clock_inhibited = FALSE;
+ }
+ 
++/* Forget the paint history of every ring buffer. The next paint of each
++ * buffer is then a full repaint. Used on activation, deactivation, mode
++ * change and view rebuild.
++ */
++static void
++reset_buffer_history (MetaBackendAnland *backend)
++{
++  for (int i = 0; i < MAX_BUFS; i++)
++    backend->buffer_paint_sequence[i] = -1;
++
++  if (backend->stage_view)
++    meta_stage_view_set_ring_buffer_age (backend->stage_view, -1);
++}
++
++/* EGL-style age of a ring buffer: 1 means it holds the result of the latest
++ * paint, 0 means unknown.
++ */
++static int
++get_buffer_age (MetaBackendAnland *backend,
++                int                buffer)
++{
++  int64_t age;
++
++  if (buffer < 0 || buffer >= MAX_BUFS ||
++      backend->buffer_paint_sequence[buffer] < 0)
++    return 0;
++
++  age = backend->paint_sequence - backend->buffer_paint_sequence[buffer] + 1;
++  return age > G_MAXINT ? G_MAXINT : (int) age;
++}
++
++static gboolean
++buffer_is_stale (MetaBackendAnland *backend,
++                 int                buffer)
++{
++  if (!backend->partial_damage)
++    return backend->buffer_dirty[buffer];
++
++  return backend->buffer_paint_sequence[buffer] != backend->paint_sequence;
++}
++
++/* Partial mode: decide what the prepare-frame paint of the current ring
++ * buffer has to cover. Real damage keeps its clip and is repaired from the
++ * damage history in meta-stage-impl.c. Unknown history forces a full
++ * repaint. A stale buffer without new damage gets a 1x1 marker clip so the
++ * paint happens, and the history repair then covers what it missed.
++ */
++static void
++prepare_partial_frame (MetaBackendAnland *backend,
++                       MetaStageView    *stage_view)
++{
++  int buffer_age = get_buffer_age (backend, backend->current_buffer);
++  gboolean has_damage;
++
++  meta_stage_view_set_ring_buffer_age (stage_view, -1);
++
++  /* A transport in fallback is about to be torn down: never leave a partial
++   * clip on the buffer, repaint it completely.
++   */
++  if (meta_anland_transport_is_fallback (backend->transport))
++    {
++      clutter_stage_view_add_redraw_clip (CLUTTER_STAGE_VIEW (stage_view),
++                                          NULL);
++      meta_stage_view_set_ring_buffer_age (stage_view, 0);
++      return;
++    }
++
++  has_damage =
++    clutter_stage_view_has_redraw_clip (CLUTTER_STAGE_VIEW (stage_view));
++  if (!has_damage && !buffer_is_stale (backend, backend->current_buffer))
++    return;
++
++  if (buffer_age == 0)
++    {
++      clutter_stage_view_add_redraw_clip (CLUTTER_STAGE_VIEW (stage_view),
++                                          NULL);
++      meta_stage_view_set_ring_buffer_age (stage_view, 0);
++    }
++  else if (has_damage)
++    {
++      meta_stage_view_set_ring_buffer_age (stage_view, buffer_age);
++    }
++  else
++    {
++      MtkRectangle layout;
++      MtkRectangle marker;
++
++      clutter_stage_view_get_layout (CLUTTER_STAGE_VIEW (stage_view), &layout);
++      marker = (MtkRectangle) {
++        .x = layout.x,
++        .y = layout.y,
++        .width = 1,
++        .height = 1,
++      };
++      clutter_stage_view_add_redraw_clip (CLUTTER_STAGE_VIEW (stage_view),
++                                          &marker);
++      meta_stage_view_set_ring_buffer_age (stage_view, buffer_age);
++    }
++}
++
+ static void
+ release_stage_view (MetaBackendAnland *backend)
+ {
+@@ -403,6 +506,7 @@
+   g_return_if_fail (!backend->frame_pending);
+ 
+   uninhibit_frame_clock (backend);
++  reset_buffer_history (backend);
+   g_clear_object (&backend->placeholder_framebuffer);
+   g_clear_object (&backend->stage_view);
+ }
+@@ -451,6 +555,7 @@
+     uninhibit_frame_clock (backend);
+ 
+   g_set_object (&backend->stage_view, stage_view);
++  reset_buffer_history (backend);
+   g_set_object (&backend->placeholder_framebuffer,
+                 clutter_stage_view_get_onscreen (CLUTTER_STAGE_VIEW (stage_view)));
+   return TRUE;
+@@ -573,6 +678,7 @@
+       backend->buffer_dirty[i] = FALSE;
+     }
+ 
++  reset_buffer_history (backend);
+   backend->consumer_active = FALSE;
+   backend->current_buffer = -1;
+   backend->frame_pending = FALSE;
+@@ -614,6 +720,22 @@
+   CoglFramebuffer *framebuffer;
+   CoglContext *cogl_context;
+   int fence_fd = -1;
++  gboolean ring_paint;
++
++  /* Every paint that went through the ring advances the per-buffer paint
++   * sequence, whether or not the frame is sent to the consumer. The
++   * meta-stage-impl damage history gets one entry per such paint.
++   */
++  ring_paint =
++    meta_stage_view_get_ring_buffer_age (META_STAGE_VIEW (stage_view)) >= 0;
++  meta_stage_view_set_ring_buffer_age (META_STAGE_VIEW (stage_view), -1);
++  if (ring_paint && backend->current_buffer >= 0 &&
++      backend->current_buffer < MAX_BUFS)
++    {
++      backend->paint_sequence++;
++      backend->buffer_paint_sequence[backend->current_buffer] =
++        backend->paint_sequence;
++    }
+ 
+   if (!backend->consumer_active || !backend->transport ||
+       meta_anland_transport_is_fallback (backend->transport))
+@@ -671,12 +793,20 @@
+   MetaBackendAnland *backend = user_data;
+ 
+   if (!backend->consumer_active || !backend->transport ||
+-      meta_anland_transport_is_fallback (backend->transport) ||
+-      !backend->buffer_ready_pending ||
+       stage_view != CLUTTER_STAGE_VIEW (backend->stage_view) ||
+       backend->current_buffer < 0 || backend->current_buffer >= MAX_BUFS)
+     return;
+ 
++  if (backend->partial_damage)
++    {
++      prepare_partial_frame (backend, META_STAGE_VIEW (stage_view));
++      return;
++    }
++
++  if (meta_anland_transport_is_fallback (backend->transport) ||
++      !backend->buffer_ready_pending)
++    return;
++
+   if (clutter_stage_view_has_redraw_clip (stage_view))
+     {
+       /* Real scene damage occurred: mark every other ring buffer stale and
+@@ -708,6 +838,8 @@
+ {
+   MetaBackendAnland *backend = user_data;
+ 
++  meta_stage_view_set_ring_buffer_age (META_STAGE_VIEW (stage_view), -1);
++
+   if (!backend->consumer_active || !backend->transport ||
+       meta_anland_transport_is_fallback (backend->transport) ||
+       !backend->buffer_ready_pending ||
+@@ -851,7 +983,7 @@
+ 
+   backend->buffer_ready_pending = TRUE;
+   needs_redraw =
+-    backend->buffer_dirty[selected_buffer] ||
++    buffer_is_stale (backend, selected_buffer) ||
+     clutter_stage_view_has_redraw_clip (
+       CLUTTER_STAGE_VIEW (backend->stage_view));
+ 
+@@ -974,6 +1106,7 @@
+   meta_anland_clipboard_set_transport (backend->clipboard, backend->transport);
+   for (int i = 0; i < MAX_BUFS; i++)
+     backend->buffer_dirty[i] = TRUE;
++  reset_buffer_history (backend);
+   backend->current_buffer = -1;
+   backend->buffer_ready_pending = FALSE;
+   inhibit_frame_clock (backend);
+@@ -1218,8 +1351,19 @@
+ static void
+ meta_backend_anland_init (MetaBackendAnland *backend_anland)
+ {
++  const char *partial_damage;
++
+   backend_anland->socket_path = get_default_socket_path ();
+   backend_anland->current_buffer = -1;
++  for (int i = 0; i < MAX_BUFS; i++)
++    backend_anland->buffer_paint_sequence[i] = -1;
++
++  /* Experimental: repair ring buffers from the damage history instead of
++   * repainting everything on any damage. Off unless set to 1.
++   */
++  partial_damage = g_getenv ("MUTTER_ANLAND_PARTIAL_DAMAGE");
++  backend_anland->partial_damage =
++    partial_damage && g_str_equal (partial_damage, "1");
+ }
+ 
+ gboolean
