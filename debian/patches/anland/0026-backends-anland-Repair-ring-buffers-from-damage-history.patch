@@ -12,6 +12,10 @@ missed regions. Fall back to a full redraw when the history is unknown
 (activation, view rebuild, reconnect, age out of range) or when the
 repair region extents exceed half of the framebuffer.
 
+With idle rendering an outdated buffer is held as is until new damage
+arrives, since the next paint repairs it anyway. This avoids painting
+every ring buffer again after each change.
+
 Experimental and off by default. Set MUTTER_ANLAND_PARTIAL_DAMAGE=1 to
 enable it.
 ---
@@ -196,18 +200,19 @@ enable it.
  
        clutter_damage_history_step (damage_history);
 --- a/src/backends/anland/meta-backend-anland.c	2026-12-22 11:48:35.182746576 +0900
-+++ b/src/backends/anland/meta-backend-anland.c	2026-12-22 11:48:35.286746576 +0900
-@@ -61,6 +61,9 @@
++++ b/src/backends/anland/meta-backend-anland.c	2026-12-22 12:32:15.486745576 +0900
+@@ -61,6 +61,10 @@
    CoglFramebuffer *placeholder_framebuffer;
    CoglFramebuffer *buffer_framebuffers[MAX_BUFS];
    gboolean buffer_dirty[MAX_BUFS];
 +  gboolean partial_damage;
++  gboolean ring_painted;
 +  int64_t paint_sequence;
 +  int64_t buffer_paint_sequence[MAX_BUFS];
    int current_buffer;
    gboolean consumer_active;
    gboolean frame_clock_inhibited;
-@@ -393,6 +396,106 @@
+@@ -393,6 +397,123 @@
    backend->frame_clock_inhibited = FALSE;
  }
  
@@ -220,6 +225,7 @@ enable it.
 +{
 +  for (int i = 0; i < MAX_BUFS; i++)
 +    backend->buffer_paint_sequence[i] = -1;
++  backend->ring_painted = FALSE;
 +
 +  if (backend->stage_view)
 +    meta_stage_view_set_ring_buffer_age (backend->stage_view, -1);
@@ -242,14 +248,20 @@ enable it.
 +  return age > G_MAXINT ? G_MAXINT : (int) age;
 +}
 +
++/* Whether the buffer must be painted even without new damage. */
 +static gboolean
-+buffer_is_stale (MetaBackendAnland *backend,
-+                 int                buffer)
++buffer_needs_catch_up (MetaBackendAnland *backend,
++                       int                buffer)
 +{
-+  if (!backend->partial_damage)
-+    return backend->buffer_dirty[buffer];
++  /* With idle rendering a buffer is only sent back after a paint, and that
++   * paint repairs it from the damage history. An outdated buffer can thus be
++   * held as is, once the consumer got a first frame. Otherwise unchanged
++   * buffers are acknowledged without a paint and must be up to date.
++   */
++  if (backend->partial_damage && backend->idle_rendering)
++    return !backend->ring_painted;
 +
-+  return backend->buffer_paint_sequence[buffer] != backend->paint_sequence;
++  return backend->buffer_dirty[buffer];
 +}
 +
 +/* Partial mode: decide what the prepare-frame paint of the current ring
@@ -280,8 +292,18 @@ enable it.
 +
 +  has_damage =
 +    clutter_stage_view_has_redraw_clip (CLUTTER_STAGE_VIEW (stage_view));
-+  if (!has_damage && !buffer_is_stale (backend, backend->current_buffer))
-+    return;
++  if (has_damage)
++    {
++      for (int i = 0; i < MAX_BUFS; i++)
++        {
++          if (i != backend->current_buffer)
++            backend->buffer_dirty[i] = TRUE;
++        }
++    }
++  else if (!buffer_needs_catch_up (backend, backend->current_buffer))
++    {
++      return;
++    }
 +
 +  if (buffer_age == 0)
 +    {
@@ -314,7 +336,7 @@ enable it.
  static void
  release_stage_view (MetaBackendAnland *backend)
  {
-@@ -403,6 +506,7 @@
+@@ -403,6 +524,7 @@
    g_return_if_fail (!backend->frame_pending);
  
    uninhibit_frame_clock (backend);
@@ -322,7 +344,7 @@ enable it.
    g_clear_object (&backend->placeholder_framebuffer);
    g_clear_object (&backend->stage_view);
  }
-@@ -451,6 +555,7 @@
+@@ -451,6 +573,7 @@
      uninhibit_frame_clock (backend);
  
    g_set_object (&backend->stage_view, stage_view);
@@ -330,7 +352,7 @@ enable it.
    g_set_object (&backend->placeholder_framebuffer,
                  clutter_stage_view_get_onscreen (CLUTTER_STAGE_VIEW (stage_view)));
    return TRUE;
-@@ -573,6 +678,7 @@
+@@ -573,6 +696,7 @@
        backend->buffer_dirty[i] = FALSE;
      }
  
@@ -338,7 +360,7 @@ enable it.
    backend->consumer_active = FALSE;
    backend->current_buffer = -1;
    backend->frame_pending = FALSE;
-@@ -614,6 +720,22 @@
+@@ -614,6 +738,23 @@
    CoglFramebuffer *framebuffer;
    CoglContext *cogl_context;
    int fence_fd = -1;
@@ -354,6 +376,7 @@ enable it.
 +  if (ring_paint && backend->current_buffer >= 0 &&
 +      backend->current_buffer < MAX_BUFS)
 +    {
++      backend->ring_painted = TRUE;
 +      backend->paint_sequence++;
 +      backend->buffer_paint_sequence[backend->current_buffer] =
 +        backend->paint_sequence;
@@ -361,7 +384,7 @@ enable it.
  
    if (!backend->consumer_active || !backend->transport ||
        meta_anland_transport_is_fallback (backend->transport))
-@@ -671,12 +793,20 @@
+@@ -671,12 +812,20 @@
    MetaBackendAnland *backend = user_data;
  
    if (!backend->consumer_active || !backend->transport ||
@@ -384,7 +407,7 @@ enable it.
    if (clutter_stage_view_has_redraw_clip (stage_view))
      {
        /* Real scene damage occurred: mark every other ring buffer stale and
-@@ -708,6 +838,8 @@
+@@ -708,6 +857,8 @@
  {
    MetaBackendAnland *backend = user_data;
  
@@ -393,16 +416,16 @@ enable it.
    if (!backend->consumer_active || !backend->transport ||
        meta_anland_transport_is_fallback (backend->transport) ||
        !backend->buffer_ready_pending ||
-@@ -851,7 +983,7 @@
+@@ -851,7 +1002,7 @@
  
    backend->buffer_ready_pending = TRUE;
    needs_redraw =
 -    backend->buffer_dirty[selected_buffer] ||
-+    buffer_is_stale (backend, selected_buffer) ||
++    buffer_needs_catch_up (backend, selected_buffer) ||
      clutter_stage_view_has_redraw_clip (
        CLUTTER_STAGE_VIEW (backend->stage_view));
  
-@@ -974,6 +1106,7 @@
+@@ -974,6 +1125,7 @@
    meta_anland_clipboard_set_transport (backend->clipboard, backend->transport);
    for (int i = 0; i < MAX_BUFS; i++)
      backend->buffer_dirty[i] = TRUE;
@@ -410,7 +433,7 @@ enable it.
    backend->current_buffer = -1;
    backend->buffer_ready_pending = FALSE;
    inhibit_frame_clock (backend);
-@@ -1218,8 +1351,19 @@
+@@ -1218,8 +1370,19 @@
  static void
  meta_backend_anland_init (MetaBackendAnland *backend_anland)
  {
