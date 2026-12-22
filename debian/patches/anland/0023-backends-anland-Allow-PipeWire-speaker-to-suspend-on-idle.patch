@@ -1,0 +1,83 @@
+From: hjlee213 <220999771+hjlee213@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:25:00 +0000
+Subject: backends/anland: Allow PipeWire speaker stream to suspend on idle
+
+Revert the unconditional zero-filled PCM keepalive added to the Anland
+PipeWire speaker bridge.
+
+Since anland-termux commit 3099822 (2026-09-02), the Android consumer
+manages AAudio playback keepalive on its own side (PLAY_IDLE_STOP_MS =
+1500 ms with audio_keepalive disabled by default to save standby power).
+Sending zero-filled PCM packets from Mutter on every PipeWire cycle
+refreshes last_pcm_ms and restarts stopped AAudio streams, defeating
+Android audio standby (~14-17% audioserver CPU while completely silent).
+
+Only forward PCM datagrams when PipeWire provides non-empty audio data,
+and remove the node properties that forced continuous processing and
+disabled idle suspension on the anland-speaker sink.
+---
+ src/backends/anland/meta-anland-audio.c | 28 +++++++---------------------
+ 1 file changed, 7 insertions(+), 21 deletions(-)
+
+diff --git a/src/backends/anland/meta-anland-audio.c b/src/backends/anland/meta-anland-audio.c
+index 43862fa..f9e87e6 100644
+--- a/src/backends/anland/meta-anland-audio.c
++++ b/src/backends/anland/meta-anland-audio.c
+@@ -32,8 +32,6 @@
+ #define MAX_AUDIO_RATE   384000
+ #define MAX_AUDIO_CHANNELS     2
+ #define MAX_AUDIO_QUANTUM  65536
+-#define KEEPALIVE_FRAMES       480
+-#define KEEPALIVE_BYTES        (KEEPALIVE_FRAMES * DEFAULT_PLAY_CHANNELS * (int) sizeof (int16_t))
+ 
+ struct _MetaAnlandAudio
+ {
+@@ -65,7 +63,6 @@
+   size_t ring_tail;
+   size_t ring_fill;
+ 
+-  uint8_t silence[KEEPALIVE_BYTES];
+ 
+   uint8_t rx[MAX_DGRAM];
+   bool loop_started;
+@@ -144,24 +141,17 @@
+     return;
+ 
+   data = &buffer->buffer->datas[0];
+-  if (audio->audio_fd >= 0)
++  if (data->data && data->chunk && data->chunk->size > 0 &&
++      audio->audio_fd >= 0)
+     {
+-      const uint8_t *payload = audio->silence;
+-      size_t payload_size = sizeof (audio->silence);
+-
+-      if (data->data && data->chunk && data->chunk->size > 0)
+-        {
+-          payload = (uint8_t *) data->data + data->chunk->offset;
+-          payload_size = data->chunk->size;
+-        }
+-
+       struct audio_msg header = {
+         .type = AUDIO_MSG_PCM,
+-        .size = payload_size,
++        .size = data->chunk->size,
+       };
+       struct iovec iov[2] = {
+         { .iov_base = &header, .iov_len = sizeof (header) },
+-        { .iov_base = (void *) payload, .iov_len = payload_size },
++        { .iov_base = (uint8_t *) data->data + data->chunk->offset,
++          .iov_len = data->chunk->size },
+       };
+       struct msghdr message = {
+         .msg_iov = iov,
+@@ -468,10 +458,6 @@
+                        PW_KEY_NODE_DESCRIPTION, "Anland remote speaker",
+                        PW_KEY_PRIORITY_SESSION, "1010",
+                        PW_KEY_PRIORITY_DRIVER, "1010",
+-                       PW_KEY_NODE_ALWAYS_PROCESS, "true",
+-                       PW_KEY_NODE_PAUSE_ON_IDLE, "false",
+-                       PW_KEY_NODE_SUSPEND_ON_IDLE, "false",
+-                       "session.suspend-timeout-seconds", "0",
+                        NULL));
+   if (!audio->capture)
+     return -1;
