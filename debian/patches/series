@@ -47,3 +47,4 @@ anland/0021-backends-anland-Render-only-on-stage-damage.patch
 anland/0022-backends-anland-Support-negotiated-idle-rendering.patch
 anland/0023-backends-anland-Allow-PipeWire-speaker-to-suspend-on-idle.patch
 anland/0024-window-actor-x11-Do-not-trust-client-opaque-region.patch
+anland/0025-backends-anland-Release-the-held-buffer-on-refresh-changes.patch

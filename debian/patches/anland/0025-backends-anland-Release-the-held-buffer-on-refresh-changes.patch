@@ -1,0 +1,56 @@
+From: hjlee213 <220999771+hjlee213@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:40:00 +0900
+Subject: backends/anland: Release the held buffer on refresh changes
+
+A display refresh change rebuilds the stage view on the same consumer
+connection. deactivate_consumer() forgets a buffer whose buffer-ready
+event was already read, but the consumer still waits for a reply to it
+and does not select another one, so no buffer-ready event ever arrives.
+
+Without idle rendering the consumer's 5 second watchdog reconnects.
+With negotiated idle rendering that watchdog is off, and the display
+stays black or frozen until the consumer app is reopened.
+
+Send FENCE_MSG_ABORTED for the held buffer before the rebuild so the
+consumer selects a new one. Also keep the negotiated idle state, because
+the consumer announces its capabilities only once per connection.
+---
+--- a/src/backends/anland/meta-backend-anland.c	2026-12-22 11:30:48.094746983 +0900
++++ b/src/backends/anland/meta-backend-anland.c	2026-12-22 11:30:48.370746983 +0900
+@@ -954,7 +954,6 @@
+   backend->current_buffer = -1;
+   backend->buffer_ready_pending = FALSE;
+   inhibit_frame_clock (backend);
+-  backend->idle_rendering = FALSE;
+   clutter_stage_view_set_present_func (CLUTTER_STAGE_VIEW (backend->stage_view),
+                                        on_stage_view_present, backend);
+   {
+@@ -1020,12 +1019,28 @@
+                           gpointer user_data)
+ {
+   MetaBackendAnland *backend = META_BACKEND_ANLAND (user_data);
++  gboolean idle_rendering;
+ 
+   if (backend->screen_info.refresh == refresh_mhz)
+     return;
+ 
+   backend->screen_info.refresh = refresh_mhz;
++
++  /* The consumer connection outlives this rebuild. If we hold a buffer whose
++   * buffer-ready event was already consumed, hand it back: the consumer waits
++   * for a reply before it selects another buffer, and once idle rendering is
++   * negotiated it has no watchdog to recover from a missing one.
++   */
++  if (backend->buffer_ready_pending)
++    meta_anland_transport_abort_frame (backend->transport);
++
++  /* Capabilities are only announced once per connection, so keep the
++   * negotiated state unless aborting the frame dropped the connection.
++   */
++  idle_rendering = backend->idle_rendering;
+   deactivate_consumer (backend);
++  backend->idle_rendering = idle_rendering;
++
+   if (!update_virtual_monitor (backend, NULL))
+     {
+       clear_transport (backend);
